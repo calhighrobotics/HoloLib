@@ -24,7 +24,7 @@ public:
     // ---- Tuning (motor degrees / millivolts) ----
     static constexpr float RAISE_MV = 12000.0f;     // full speed up
     static constexpr float SCORE_MV = 4000.0f;      // ~33% speed down while scoring
-    static constexpr float HOME_FAST_MV = 12000.0f; // homing speed when far from zero
+    static constexpr float HOME_FAST_MV = 8000.0f;  // ~66% homing speed until the slow zone
     static constexpr float HOME_SLOW_MV = 3000.0f;  // homing speed near zero
     static constexpr float SLOWDOWN_DEG = 200.0f;   // start slowing this far above zero
     static constexpr float ZERO_TOL_DEG = 5.0f;     // counts as "at zero" within this
