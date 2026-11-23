@@ -7,8 +7,8 @@
 #include "hololib/motions/motion_handler.hpp"
 #include "hololib/motions/motions.hpp"
 #include "hololib/util/GainScheduler.hpp"
-#include "hololib/util/modular_lift.hpp"
 #include "hololib/util/replay.hpp"
+#include "lift.hpp"
 #include "pros/ai_vision.hpp"
 #include "pros/imu.hpp"
 
@@ -23,11 +23,6 @@ int backRPort = -5;
 
 // IMU port
 int imuPort = 10;
-
-std::vector<LiftMotorConfig> lift_motor_configs = {
-    {-11, pros::MotorGear::red},
-    {12, pros::MotorGear::red}
-};
 
 Eigen::Matrix3f cameraMatrix = (Eigen::Matrix3f() << 383.57019326565296f * 0.5f,
                                 0.0f,
@@ -55,6 +50,9 @@ pros::Motor frontRight = pros::Motor(frontRPort, pros::MotorGear::green);
 pros::Motor backLeft = pros::Motor(backLPort, pros::MotorGear::green);
 pros::Motor backRight = pros::Motor(backRPort, pros::MotorGear::green);
 pros::Imu imu = pros::Imu(imuPort);
+pros::Motor roller1 = pros::Motor(16, pros::MotorGear::green); // 5.5W roller motor
+pros::Motor roller2 = pros::Motor(17, pros::MotorGear::green); // 5.5W roller motor
+pros::Motor clawMotor = pros::Motor(18, pros::MotorGear::green);
 pros::AIVision visionSensor = pros::AIVision(8);
 
 // Initialize odometry configuration. This has to be constructed before chassis:
@@ -77,20 +75,8 @@ hololib::ApriltagLocalization tagOdom =
 // Initialize obstacle manager
 hololib::ObstacleManager obstacles = hololib::ObstacleManager();
 
-// Initialize lift motor configs
-LiftConfig my_lift_config = {
-    .gear_ratio = 12.0f / 84.0f,
-    .arm_length = 15.0f,
-    .arm_mass_kg = 2.0f,
-    .payload_mass_kg = 0.0f,
-    .kG_base = 1750.0f / (2.0f * 9.81f),
-    .tolerance = 5.0f,
-    .K = Eigen::Matrix<float, 1, 2>{2.9331f, 1.4557f}, // Initialize k gain matrix for lqr
-    .spool_radius = 1.5f
-};
-
-// Initialize lift using lqr control
-ModularLift my_lift(lift_motor_configs, LiftMechanism::CASCADE, my_lift_config);
+// Lift on ports 11 (reversed) and 12, red cartridges. Positive voltage = up.
+Lift lift({-11, 12}, pros::MotorGears::red);
 
 void initialize() {
     pros::lcd::initialize();
@@ -99,6 +85,9 @@ void initialize() {
     chassis.calibrate();
     odom.startTask();
     tagOdom.startTask(100);
+
+    // Lift starts resting; its zero is wherever it sits now
+    lift.rest();
 
     // Set PID gains for chassis
     xSched.setGains({
@@ -135,7 +124,7 @@ void initialize() {
 
 void disabled() {
     odom.setPose(0, 0, 0);
-    my_lift.cancel();
+    lift.rest();
 }
 
 void competition_initialize() {}
@@ -178,12 +167,25 @@ void autonomous() {
 void opcontrol() {
     odom.setPose(0, 0, 0);
 
-    constexpr float LIFT_MANUAL_MV = 12000.0f; // manual lift voltage (max 12000 = full speed)
-    bool liftWasManual = false;
+    // Claw state machine (starts doing nothing)
+    enum class ClawState { IDLE, INTAKE, HOLD_IN, REVERSE, SCORE_REVERSE };
+    ClawState clawState = ClawState::IDLE;
+    constexpr uint32_t CLAW_HOLD_MS = 250; // press longer than this counts as a hold, not a click
+    bool r1Down = false;
+    bool r1IsHold = false;
+    bool r1Consumed = false; // R1 press was used to end scoring, not for the claw
+    uint32_t r1PressTime = 0;
 
-    // Example drive curves
-    hololib::Chassis::DriveCurve movement_curve{.curve_multipler = 1.01, .deadzone = 5, .minimum_output = 5};
-    hololib::Chassis::DriveCurve rotation_curve{.curve_multipler = 1.028, .deadzone = 5, .minimum_output = 5};
+    // Stick deadzones (joystick units, 0-127). Inputs smaller than this are ignored,
+    // and the rest of the range is rescaled so there is no jump at the edge.
+    constexpr float MOVE_DEADZONE = 10.0f;   // left stick (forward / strafe)
+    constexpr float TURN_DEADZONE = 10.0f;   // right stick (turning)
+
+    // Drive curves
+    hololib::Chassis::DriveCurve movement_curve{
+        .curve_multipler = 1.01, .deadzone = MOVE_DEADZONE, .minimum_output = 5};
+    hololib::Chassis::DriveCurve rotation_curve{
+        .curve_multipler = 1.028, .deadzone = TURN_DEADZONE, .minimum_output = 5};
 
     // hololib::DriverReplay::logReplayData(master, 100, poseGetter); // allows logging for driver replay
 
@@ -193,19 +195,77 @@ void opcontrol() {
         int sideways = master.get_analog(ANALOG_LEFT_X);
         int rotation = master.get_analog(ANALOG_RIGHT_X);
 
-        // Lift: hold R1 to raise, hold R2 to lower, hold position on release
-        bool liftUp = master.get_digital(DIGITAL_R1);
-        bool liftDown = master.get_digital(DIGITAL_R2);
-        if (liftUp && !liftDown) {
-            my_lift.moveManual(LIFT_MANUAL_MV);
-            liftWasManual = true;
-        } else if (liftDown && !liftUp) {
-            my_lift.moveManual(-LIFT_MANUAL_MV);
-            liftWasManual = true;
-        } else if (liftWasManual) {
-            my_lift.holdCurrent();
-            liftWasManual = false;
+        // Lift
+        //   L1 held: raise at full speed, hold position on release
+        //   L2:      scoring, slowly lower until R1 is pressed
+        //   R2:      cancel and home back to zero
+        bool l1 = master.get_digital(DIGITAL_L1);
+        bool l2Pressed = master.get_digital_new_press(DIGITAL_L2);
+        bool r2Pressed = master.get_digital_new_press(DIGITAL_R2);
+        if (r2Pressed) {
+            lift.home();
+        } else if (l1) {
+            lift.raise();
+        } else if (lift.getState() == Lift::State::RAISING) {
+            lift.hold(); // L1 released
+        } else if (l2Pressed) {
+            lift.score();
         }
+
+        bool r1 = master.get_digital(DIGITAL_R1);
+        uint32_t now = pros::millis();
+
+        // R1 while scoring: stop the lift and spit out with the claw at full power
+        if (r1 && !r1Down && lift.getState() == Lift::State::SCORING) {
+            lift.hold();
+            clawState = ClawState::SCORE_REVERSE;
+            r1Down = true;
+            r1Consumed = true;
+        }
+
+        lift.update();
+
+        // Claw (R1): hold = intake full power, click/release = hold in at 50%,
+        // click while holding in = reverse at 50%, click while reversing = stop
+        if (r1 && !r1Down) {
+            r1Down = true;
+            r1IsHold = false;
+            r1PressTime = now;
+        }
+        if (r1 && r1Down && !r1Consumed && !r1IsHold && now - r1PressTime >= CLAW_HOLD_MS) {
+            r1IsHold = true;
+            clawState = ClawState::INTAKE;
+        }
+        if (!r1 && r1Down) {
+            r1Down = false;
+            if (r1Consumed) {
+                r1Consumed = false; // that press ended scoring; leave the claw reversing
+            } else if (r1IsHold) {
+                clawState = ClawState::HOLD_IN; // released from hold
+            } else {
+                switch (clawState) { // a click
+                case ClawState::IDLE:    clawState = ClawState::HOLD_IN; break;
+                case ClawState::HOLD_IN: clawState = ClawState::REVERSE; break;
+                case ClawState::REVERSE: clawState = ClawState::IDLE; break;
+                case ClawState::INTAKE:  clawState = ClawState::HOLD_IN; break;
+                case ClawState::SCORE_REVERSE: clawState = ClawState::IDLE; break;
+                }
+            }
+        }
+        float clawMv = 0.0f;
+        switch (clawState) {
+        case ClawState::IDLE:    clawMv = 0.0f; break;
+        case ClawState::INTAKE:  clawMv = 12000.0f; break;
+        case ClawState::HOLD_IN: clawMv = 6000.0f; break;
+        case ClawState::REVERSE: clawMv = -6000.0f; break;
+        case ClawState::SCORE_REVERSE: clawMv = -12000.0f; break;
+        }
+        clawMotor.move_voltage(clawMv);
+
+        // Hold B to spin both rollers (16 and 17) at full power
+        float rollerMv = master.get_digital(DIGITAL_B) ? 12000.0f : 0.0f;
+        roller1.move_voltage(rollerMv);
+        roller2.move_voltage(rollerMv);
 
         // Detects collisions utilizing multiple information from the motors (velocity current, motor load and
         // effeciency)
