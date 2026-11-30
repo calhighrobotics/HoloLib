@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pros/motor_group.hpp"
+#include "robot_config.hpp"
 #include <cstdint>
 #include <initializer_list>
 
@@ -21,16 +22,16 @@ public:
         SCORING   // slowly lowering for scoring
     };
 
-    // ---- Tuning (motor degrees / millivolts) ----
-    static constexpr float RAISE_MV = 12000.0f;     // full speed up
-    static constexpr float SCORE_MV = 4000.0f;      // ~33% speed down while scoring
-    static constexpr float HOME_FAST_MV = 8000.0f;  // ~66% homing speed until the slow zone
-    static constexpr float HOME_SLOW_MV = 3000.0f;  // homing speed near zero
-    static constexpr float SLOWDOWN_DEG = 200.0f;   // start slowing this far above zero
-    static constexpr float ZERO_TOL_DEG = 5.0f;     // counts as "at zero" within this
-    static constexpr float STALL_RPM = 5.0f;        // below this while homing = stalled
-    static constexpr uint32_t STALL_MS = 200;       // stalled this long = at the bottom
-    static constexpr uint32_t STALL_GRACE_MS = 300; // ignore stall right after homing starts
+    // Tuning lives in robot_config.hpp
+    static constexpr float RAISE_MV = cfg::pctToMv(cfg::LIFT_RAISE_PCT);
+    static constexpr float SCORE_MV = cfg::pctToMv(cfg::LIFT_SCORE_PCT);
+    static constexpr float HOME_FAST_MV = cfg::pctToMv(cfg::LIFT_HOME_FAST_PCT);
+    static constexpr float HOME_SLOW_MV = cfg::pctToMv(cfg::LIFT_HOME_SLOW_PCT);
+    static constexpr float SLOWDOWN_DEG = cfg::LIFT_SLOWDOWN_DEG;
+    static constexpr float ZERO_TOL_DEG = cfg::LIFT_ZERO_TOL_DEG;
+    static constexpr float STALL_RPM = cfg::LIFT_STALL_RPM;
+    static constexpr uint32_t STALL_MS = cfg::LIFT_STALL_MS;
+    static constexpr uint32_t STALL_GRACE_MS = cfg::LIFT_STALL_GRACE_MS;
 
     Lift(std::initializer_list<std::int8_t> ports, pros::MotorGears gearset);
 

@@ -52,7 +52,7 @@ pros::Motor backRight = pros::Motor(backRPort, pros::MotorGear::green);
 pros::Imu imu = pros::Imu(imuPort);
 pros::Motor roller1 = pros::Motor(16, pros::MotorGear::green); // 5.5W roller motor
 pros::Motor roller2 = pros::Motor(17, pros::MotorGear::green); // 5.5W roller motor
-pros::Motor clawMotor = pros::Motor(18, pros::MotorGear::green);
+pros::Motor clawMotor = pros::Motor(19, pros::MotorGear::green);
 pros::AIVision visionSensor = pros::AIVision(8);
 
 // Initialize odometry configuration. This has to be constructed before chassis:
@@ -170,18 +170,15 @@ void opcontrol() {
     // Claw state machine (starts doing nothing)
     enum class ClawState { IDLE, INTAKE, HOLD_IN, REVERSE, SCORE_REVERSE };
     ClawState clawState = ClawState::IDLE;
-    constexpr uint32_t CLAW_HOLD_MS = 250; // press longer than this counts as a hold, not a click
     bool r1Down = false;
     bool r1IsHold = false;
     bool r1Consumed = false; // R1 press was used to end scoring, not for the claw
     uint32_t r1PressTime = 0;
 
-    // Stick deadzones (joystick units, 0-127). Inputs smaller than this are ignored,
-    // and the rest of the range is rescaled so there is no jump at the edge.
-    constexpr float MOVE_DEADZONE = 10.0f;   // left stick (forward / strafe)
-    constexpr float TURN_DEADZONE = 10.0f;   // right stick (turning)
+    // All speeds and deadzones are in robot_config.hpp
+    using cfg::MOVE_DEADZONE, cfg::STRAFE_DEADZONE, cfg::TURN_DEADZONE, cfg::CLAW_HOLD_MS, cfg::pctToMv;
 
-    // Drive curves
+    // Drive curves (stick deadzones ignore small inputs, the rest of the range is rescaled)
     hololib::Chassis::DriveCurve movement_curve{
         .curve_multipler = 1.01, .deadzone = MOVE_DEADZONE, .minimum_output = 5};
     hololib::Chassis::DriveCurve rotation_curve{
@@ -192,11 +189,21 @@ void opcontrol() {
     while (true) {
         // Receive inputs from controller
         int forward = master.get_analog(ANALOG_LEFT_Y);
-        int sideways = master.get_analog(ANALOG_LEFT_X);
+        float sideways = master.get_analog(ANALOG_LEFT_X);
+
+        // Strafe deadzone: ignore small sideways input, then remap so the output
+        // starts right at the drive curve's deadzone edge (smooth ramp, no jump)
+        if (std::abs(sideways) < STRAFE_DEADZONE) {
+            sideways = 0.0f;
+        } else {
+            float sign = sideways > 0 ? 1.0f : -1.0f;
+            sideways = sign * (MOVE_DEADZONE + (std::abs(sideways) - STRAFE_DEADZONE) * (127.0f - MOVE_DEADZONE) /
+                                                   (127.0f - STRAFE_DEADZONE));
+        }
         int rotation = master.get_analog(ANALOG_RIGHT_X);
 
         // Lift
-        //   L1 held: raise at full speed, hold position on release
+        //   L1 held: raise, hold position on release
         //   L2:      scoring, slowly lower until R1 is pressed
         //   R2:      cancel and home back to zero
         bool l1 = master.get_digital(DIGITAL_L1);
@@ -225,8 +232,8 @@ void opcontrol() {
 
         lift.update();
 
-        // Claw (R1): hold = intake full power, click/release = hold in at 50%,
-        // click while holding in = reverse at 50%, click while reversing = stop
+        // Claw (R1): hold = intake, click/release = hold piece in,
+        // click while holding in = open, click while open = stop
         if (r1 && !r1Down) {
             r1Down = true;
             r1IsHold = false;
@@ -255,15 +262,15 @@ void opcontrol() {
         float clawMv = 0.0f;
         switch (clawState) {
         case ClawState::IDLE:    clawMv = 0.0f; break;
-        case ClawState::INTAKE:  clawMv = 12000.0f; break;
-        case ClawState::HOLD_IN: clawMv = 6000.0f; break;
-        case ClawState::REVERSE: clawMv = -6000.0f; break;
-        case ClawState::SCORE_REVERSE: clawMv = -12000.0f; break;
+        case ClawState::INTAKE:        clawMv = pctToMv(cfg::CLAW_INTAKE_PCT); break;
+        case ClawState::HOLD_IN:       clawMv = pctToMv(cfg::CLAW_HOLD_IN_PCT); break;
+        case ClawState::REVERSE:       clawMv = -pctToMv(cfg::CLAW_OPEN_PCT); break;
+        case ClawState::SCORE_REVERSE: clawMv = -pctToMv(cfg::CLAW_SCORE_OPEN_PCT); break;
         }
         clawMotor.move_voltage(clawMv);
 
-        // Hold B to spin both rollers (16 and 17) at full power
-        float rollerMv = master.get_digital(DIGITAL_B) ? 12000.0f : 0.0f;
+        // Hold B to spin both rollers (16 and 17)
+        float rollerMv = master.get_digital(DIGITAL_B) ? pctToMv(cfg::ROLLER_PCT) : 0.0f;
         roller1.move_voltage(rollerMv);
         roller2.move_voltage(rollerMv);
 

@@ -86,27 +86,29 @@ void Lift::update() {
         break;
 
     case State::LOWERING: {
-        float pos = getPosition();
         uint32_t now = pros::millis();
 
-        // Stall detection: if the lift stops moving while homing, it is on the
-        // hard stop even if the encoder disagrees, so treat that as zero.
+        // Far from zero: come down fast. The encoder only decides where to slow
+        // down, never where to stop, so a stale zero can't end homing early.
+        if (getPosition() > SLOWDOWN_DEG) {
+            stalling = false;
+            motors.move_voltage(-HOME_FAST_MV);
+            break;
+        }
+
+        // Slow zone: creep down until the lift is physically on the hard stop,
+        // even if that is below the old zero.
+        motors.move_voltage(-HOME_SLOW_MV);
+
         if (now - homeStartTime > STALL_GRACE_MS && std::abs(averageVelocity()) < STALL_RPM) {
             if (!stalling) {
                 stalling = true;
                 stallStartTime = now;
             } else if (now - stallStartTime >= STALL_MS) {
-                rest();
-                break;
+                rest(); // on the bottom: cut power and set zero here
             }
         } else {
             stalling = false;
-        }
-
-        if (pos <= ZERO_TOL_DEG) {
-            rest();
-        } else {
-            motors.move_voltage(pos < SLOWDOWN_DEG ? -HOME_SLOW_MV : -HOME_FAST_MV);
         }
         break;
     }
